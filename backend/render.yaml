@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: focusaudio-backend
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: LOG_LEVEL
+        value: INFO
+      - key: STREAM_CACHE_TTL
+        value: "900"
