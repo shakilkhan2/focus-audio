@@ -1,7 +1,9 @@
 import asyncio
+import base64
 import logging
 import mimetypes
 import os
+import shutil
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -136,6 +138,47 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(HTTPException)
+async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"detail": exc.detail},
+        headers=CORS_HEADERS,
+    )
+
+
+def _resolve_cookiefile() -> Optional[str]:
+    """Return a writable cookiefile path if user cookies are configured on Render."""
+    writable_path = "/tmp/focusaudio-cookies.txt"
+
+    b64_cookies = os.getenv("YTDLP_COOKIES_B64", "").strip()
+    if b64_cookies:
+        try:
+            decoded = base64.b64decode(b64_cookies).decode("utf-8")
+            with open(writable_path, "w", encoding="utf-8") as fh:
+                fh.write(decoded)
+            return writable_path
+        except Exception as exc:
+            logger.warning("Failed to decode YTDLP_COOKIES_B64: %s", exc)
+
+    raw_cookies = os.getenv("YTDLP_COOKIES", "").strip()
+    if raw_cookies:
+        with open(writable_path, "w", encoding="utf-8") as fh:
+            fh.write(raw_cookies)
+        return writable_path
+
+    for candidate in (os.getenv("YTDLP_COOKIES_PATH", "").strip(), "/etc/secrets/cookies.txt"):
+        if candidate and os.path.isfile(candidate):
+            try:
+                shutil.copyfile(candidate, writable_path)
+                return writable_path
+            except OSError as exc:
+                logger.warning("Failed to copy cookiefile %s: %s", candidate, exc)
+                return candidate
+
+    return None
+
+
 def validate_url(raw_url: str) -> str:
     url = raw_url.strip()
     if not url:
@@ -164,7 +207,7 @@ def resolve_mime_type(ext: str, upstream_type: Optional[str] = None) -> str:
 
 
 def _run_ytdlp_extract(url: str) -> Dict[str, Any]:
-    ydl_opts = {
+    ydl_opts: Dict[str, Any] = {
         "format": FORMAT_SELECTOR,
         "quiet": True,
         "no_warnings": True,
@@ -175,6 +218,10 @@ def _run_ytdlp_extract(url: str) -> Dict[str, Any]:
         "nocheckcertificate": False,
         "socket_timeout": 20,
     }
+    cookiefile = _resolve_cookiefile()
+    if cookiefile:
+        ydl_opts["cookiefile"] = cookiefile
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
         if not info:
@@ -241,6 +288,16 @@ async def extract_track(url: str, force_refresh: bool = False) -> ExtractedTrack
                 track_cache.set(url, direct)
                 return direct
             logger.warning("yt-dlp failed for %s: %s", url, exc)
+            err_text = str(exc)
+            if "not a bot" in err_text.lower() or "sign in to confirm" in err_text.lower():
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "YouTube blocked this cloud server IP with a sign-in/bot check. "
+                        "Add your Netscape cookies.txt as a Render Secret File (/etc/secrets/cookies.txt) "
+                        "or YTDLP_COOKIES_B64 env var to authenticate requests."
+                    ),
+                ) from exc
             raise HTTPException(
                 status_code=422,
                 detail=f"Could not extract an audio stream from this URL: {exc}",

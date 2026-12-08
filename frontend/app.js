@@ -64,6 +64,8 @@
     artworkUrl: createArtworkDataUrl(),
     coldStartTimer: null,
     activeRequestId: 0,
+    infoPending: false,
+    backendError: null,
   };
 
   // --- Initialization ---
@@ -326,6 +328,8 @@
     clearStatus();
     clearColdStartTimer();
     const requestId = ++state.activeRequestId;
+    state.infoPending = !direct;
+    state.backendError = null;
 
     const domain = cleanDomain(parsed);
     const initialTitle = (savedMeta && savedMeta.title) || deriveFallbackTitle(parsed);
@@ -439,10 +443,14 @@
     } catch (err) {
       if (state.activeRequestId !== requestId) return;
       if (err && err.name !== "AbortError") {
-        // Only show error if audio itself hasn't started playing
+        state.backendError = err.message || "Could not extract audio from this link.";
         if (audio.paused && audio.readyState < 2) {
-          showStatus(err.message || "Could not extract audio from this link.", "error");
+          showStatus(state.backendError, "error");
         }
+      }
+    } finally {
+      if (state.activeRequestId === requestId) {
+        state.infoPending = false;
       }
     }
   }
@@ -525,6 +533,15 @@
     setLoadingState(false);
     updatePlayPauseIcons(false);
     if (!state.currentTrack) return;
+
+    if (state.backendError) {
+      showStatus(state.backendError, "error");
+      return;
+    }
+    if (!state.currentTrack.direct && state.infoPending) {
+      // Wait for concurrent /api/info to surface the exact backend error detail
+      return;
+    }
 
     const msg = state.currentTrack.direct
       ? "Could not play this audio link. Check that the file is accessible and supported."
